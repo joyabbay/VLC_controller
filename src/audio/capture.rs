@@ -45,6 +45,10 @@ pub struct Recorder{
     //This is meant to be used only while testing
     #[cfg(test)]
     duration: Option<std::time::Duration>,
+    channels: u16,
+    sample_rate: u32,
+    sample_format: SampleFormat,
+
 }
 
 fn append_samples<T>(data: &[T], buffer: &Arc<Mutex<Vec<f32>>>)
@@ -76,8 +80,11 @@ impl Recorder {
             Self{
                 buffer: Arc::new(Mutex::new(Vec::new())),
                 stream: None,
+                channels: 2,
+                sample_format: SampleFormat::F32,
+                sample_rate: 44100,
                 #[cfg(test)]
-                duration: Some(std::time::Duration::from_secs(5))
+                duration: Some(std::time::Duration::from_secs(5)),
             }
         )
     }
@@ -88,6 +95,9 @@ impl Recorder {
             Self{
                 buffer: Arc::new(Mutex::new(Vec::new())),
                 stream: None,
+                channels: 2,
+                sample_format: SampleFormat::F32,
+                sample_rate: 44100,
                 #[cfg(test)]
                 duration
             }
@@ -109,12 +119,13 @@ impl Recorder {
             .default_input_config()
             .context("No default input config found")?;
 
-        let sample_rate = input_config.sample_rate();
-        let channels = input_config.channels();
+        self.sample_rate = input_config.sample_rate();
+        self.channels = input_config.channels();
         let sample_format = input_config.sample_format();
+        self.sample_format = sample_format;
 
         let stream_config: StreamConfig = input_config.into();
-        println!("Starting audio capture: {sample_rate:?} Hz and {channels:?} channels");
+        println!("Starting audio capture: {:?} Hz and {:?} channels",self.sample_rate, self.channels);
 
         //macro: here ty means type
         macro_rules! build_stream {
@@ -165,23 +176,6 @@ impl Recorder {
     }
 }
 
-#[cfg(test)]
-fn record_wav() -> anyhow::Result<()>{
-    let host = cpal::default_host();
-    let device = host.default_input_device();
-    let input_device = if let Some(input_device) = device {
-        input_device
-    }else{
-        anyhow::bail!("No default input device found for host");
-    };
-
-    let config = input_device.default_input_config().context("no default input config found")?;
-    //The WAV file path which we are recording
-    const PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/audio.wav");
-
-
-    Ok(())
-}
 
 #[cfg(test)]
 mod tests {
@@ -190,6 +184,31 @@ mod tests {
 fn print_devices() {
     enumerate_devices().unwrap();
 }
+    #[test]
+    fn record_wav() -> anyhow::Result<()>{
+        use hound::{SampleFormat, WavSpec, WavWriter};
+
+        const PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/test.wav");
+        let mut recorder = Recorder::init_with_duration(Some(std::time::Duration::from_secs(20)))?;
+        recorder.start()?;
+        let wav_spec = WavSpec{
+            channels: recorder.channels,
+            sample_rate: recorder.sample_rate,
+            sample_format: if recorder.sample_format.is_float(){SampleFormat
+            ::Float} else{SampleFormat::Int},
+            bits_per_sample: recorder.sample_format.bits_per_sample() as u16,
+        };
+
+        let mut writer = WavWriter::create(PATH, wav_spec)?;
+
+        for &sample in recorder.buffer.lock().unwrap().iter() {
+            writer.write_sample(sample)?;
+        }
+
+        writer.finalize()?;
+        Ok(())
+
+    }
 }
 /*
 Fields of device input config explained:
