@@ -91,3 +91,4 @@ fn parse_command(input: &str) -> Option<VlcCommand> {
         _ => return None,
     })
 }
+//TODO: If child is unresponsive kill parent as well

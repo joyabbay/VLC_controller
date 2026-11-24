@@ -30,7 +30,6 @@ impl VlcInterface for PipeClient {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
-
         let writer = child
             .stdin
             .take()
