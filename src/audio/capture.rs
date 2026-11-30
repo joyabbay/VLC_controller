@@ -188,7 +188,7 @@ fn print_devices() {
     fn record_wav() -> anyhow::Result<()>{
         use hound::{SampleFormat, WavSpec, WavWriter};
 
-        const PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/test.wav");
+        const PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/test_nil.wav");
         let mut recorder = Recorder::init_with_duration(Some(std::time::Duration::from_secs(20)))?;
         recorder.start()?;
         let wav_spec = WavSpec{
