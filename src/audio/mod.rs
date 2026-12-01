@@ -1,5 +1,6 @@
-mod capture;
-mod format;
-mod resample;
+pub mod audio_thread;
+pub mod capture;
+pub mod consumer;
+pub mod format;
 mod kws;
-mod audio_thread;
+mod resample;

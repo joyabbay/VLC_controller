@@ -7,17 +7,17 @@ use cpal::{FromSample, I24, SampleFormat, SizedSample, StreamConfig, U24};
 
 //todo: handle overflows elegantly instead of just stopping
 #[cfg(test)]
-const MAX_BUFFER_SIZE: usize = 48000*60*10;
+const MAX_BUFFER_SIZE: usize = 48000 * 60 * 10;
 
 //TODO: Later on refactor all anyhows to thiserror
 #[cfg(test)]
-fn enumerate_devices() -> anyhow::Result<()>{
+fn enumerate_devices() -> anyhow::Result<()> {
     //we will concern ourselves only with input devices
     let available_devices = cpal::available_hosts();
     for host_id in available_devices {
         let host = cpal::host_from_id(host_id)?;
         let device_in = host.default_input_device();
-        match device_in{
+        match device_in {
             Some(device) => {
                 let config = device.default_input_config()?;
                 println!("Default input config {:?}", config);
@@ -30,7 +30,7 @@ fn enumerate_devices() -> anyhow::Result<()>{
     Ok(())
 }
 
-pub struct Recorder{
+pub struct Recorder {
     //Arc: allows multiple threads to own same date
     //Mutex: allows only one thread  to mutate value in the variable
     //Arc<Mutex<>>: allows multiple threads to safely own and mutate same data
@@ -70,11 +70,8 @@ where
 // Tests keep the original interleaved layout so the recorded WAV can use the
 // device's real channel count.
 #[cfg(test)]
-fn append_samples<T>(
-    data: &[T],
-    buffer: &Arc<Mutex<Vec<f32>>>,
-    _channels: usize,
-) where
+fn append_samples<T>(data: &[T], buffer: &Arc<Mutex<Vec<f32>>>, _channels: usize)
+where
     T: SizedSample,
     f32: FromSample<T>,
 {
@@ -89,11 +86,8 @@ fn append_samples<T>(
 // The voice pipeline consumes mono audio. Average each interleaved frame into
 // one f32 sample and hand the completed chunk to the next stage.
 #[cfg(not(test))]
-fn append_samples<T>(
-    data: &[T],
-    sender: &crossbeam_channel::Sender<Vec<f32>>,
-    channels: usize,
-) where
+fn append_samples<T>(data: &[T], sender: &crossbeam_channel::Sender<Vec<f32>>, channels: usize)
+where
     T: SizedSample,
     f32: FromSample<T>,
 {
@@ -103,14 +97,7 @@ fn append_samples<T>(
     //No need of seperately using `format.rs` leave that for test only
     let mono: Vec<f32> = data
         .chunks_exact(channels)
-        .map(|frame| {
-            frame
-                .iter()
-                .copied()
-                .map(sample_to_f32::<T>)
-                .sum::<f32>()
-                / channels as f32
-        })
+        .map(|frame| frame.iter().copied().map(sample_to_f32::<T>).sum::<f32>() / channels as f32)
         .collect();
 
     // Don't block the real-time audio callback if the consumer is behind.
@@ -128,34 +115,30 @@ impl Recorder {
     ///Initialize the recorder for default host
     /// We need to send the channel to initialize
     #[cfg(not(test))]
-    pub fn new(channel: crossbeam_channel::Sender<Vec<f32>>) -> anyhow::Result<Self>{
-        Ok(
-            Self{
-                buffer: channel,
-                stream: None,
-                channels: 2,
-                sample_format: SampleFormat::F32,
-                //Todo: #1 use devices sample rate
-                sample_rate: 44100,
-            }
-        )
+    pub fn new(channel: crossbeam_channel::Sender<Vec<f32>>) -> anyhow::Result<Self> {
+        Ok(Self {
+            buffer: channel,
+            stream: None,
+            channels: 2,
+            sample_format: SampleFormat::F32,
+            //Todo: #1 use devices sample rate
+            sample_rate: 44100,
+        })
     }
 
     #[cfg(test)]
-    fn init_with_duration(duration: Option<std::time::Duration>) -> anyhow::Result<Self>{
-        Ok(
-            Self{
-                buffer: Arc::new(Mutex::new(Vec::<f32>::new())),
-                stream: None,
-                channels: 2,
-                sample_format: SampleFormat::F32,
-                sample_rate: 44100,
-                duration
-            }
-        )
+    fn init_with_duration(duration: Option<std::time::Duration>) -> anyhow::Result<Self> {
+        Ok(Self {
+            buffer: Arc::new(Mutex::new(Vec::<f32>::new())),
+            stream: None,
+            channels: 2,
+            sample_format: SampleFormat::F32,
+            sample_rate: 44100,
+            duration,
+        })
     }
 
-    pub fn start(&mut self) -> anyhow::Result<()>{
+    pub fn start(&mut self) -> anyhow::Result<()> {
         if self.stream.is_some() {
             anyhow::bail!("Audio capture has already been started");
         }
@@ -164,7 +147,7 @@ impl Recorder {
         let device = host.default_input_device();
         let input_device = if let Some(input_device) = device {
             input_device
-        } else{
+        } else {
             anyhow::bail!("No default input device found for host");
         };
         let input_config = input_device
@@ -178,7 +161,10 @@ impl Recorder {
         let channels_usize = self.channels as usize;
 
         let stream_config: StreamConfig = input_config.into();
-        println!("Starting audio capture: {:?} Hz and {:?} channels",self.sample_rate, self.channels);
+        println!(
+            "Starting audio capture: {:?} Hz and {:?} channels",
+            self.sample_rate, self.channels
+        );
 
         //macro: here ty means type
         macro_rules! build_stream {
@@ -215,7 +201,9 @@ impl Recorder {
             format => anyhow::bail!("Unsupported input sample format: {format:?}"),
         };
 
-        stream.play().context("Failed to start audio capture stream")?;
+        stream
+            .play()
+            .context("Failed to start audio capture stream")?;
         self.stream = Some(stream);
 
         // Tests use a bounded recording so they can inspect the captured
@@ -234,7 +222,6 @@ impl Recorder {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -245,7 +232,7 @@ mod tests {
     }
 
     #[test]
-    fn record_wav() -> anyhow::Result<()>{
+    fn record_wav() -> anyhow::Result<()> {
         use hound::{WavSpec, WavWriter};
 
         const PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/test_nil.wav");
@@ -254,7 +241,7 @@ mod tests {
 
         // The test buffer stores normalized f32 samples, including all
         // interleaved channels, so write them as a 32-bit float WAV.
-        let wav_spec = WavSpec{
+        let wav_spec = WavSpec {
             channels: recorder.channels,
             sample_rate: recorder.sample_rate,
             sample_format: hound::SampleFormat::Float,
