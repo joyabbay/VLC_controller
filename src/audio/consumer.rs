@@ -86,3 +86,45 @@ impl AudioConsumer {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audio_consumer_init_succeeds_for_common_rates() -> anyhow::Result<()> {
+        for rate in [16_000_u32, 44_100, 48_000] {
+            let (_tx, rx) = crossbeam_channel::bounded::<Vec<f32>>(4);
+            let _consumer = AudioConsumer::init(rx, rate)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn audio_consumer_processes_chunks_and_exits_on_disconnect() -> anyhow::Result<()> {
+        let (tx, rx) = crossbeam_channel::bounded::<Vec<f32>>(8);
+        let mut consumer = AudioConsumer::init(rx, 48_000)?;
+
+        let handle = std::thread::spawn(move || {
+            let result = consumer.run();
+            (result, consumer.input_accum.len())
+        });
+
+        // Send ~1 second of synthetic 48 kHz audio in 100 ms chunks so both
+        // resampling and KWS decoding execute multiple times.
+        let chunk = vec![0.0_f32; 4_800];
+        for _ in 0..10 {
+            tx.send(chunk.clone())?;
+        }
+        drop(tx);
+
+        let (result, remaining) = handle.join().expect("consumer thread panicked");
+        // `run()` loops on `rx.recv()?`, so channel disconnect terminates it with Err.
+        assert!(result.is_err());
+        assert!(
+            remaining <= INPUT_ACCUM_LEN,
+            "expected remaining buffered samples ({remaining}) <= {INPUT_ACCUM_LEN}"
+        );
+        Ok(())
+    }
+}

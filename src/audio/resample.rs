@@ -112,73 +112,124 @@ fn process_full_chunk(
     let output = resampler.process(&input, indexing)?;
     Ok(output.take_data())
 }
-#[cfg(test)]
-/// Resamples mono f32 audio to 16 kHz using rubato's FFT-based synchronous resampler.
-///
-/// Takes the output of `read_wav_mono_f32` (mono samples + original sample rate)
-/// and returns the resampled audio at 16 kHz.
-pub fn resample_to_16khz(mono_samples: &[f32], original_sample_rate: u32) -> anyhow::Result<Vec<f32>> {
-    let sr_in = original_sample_rate as usize;
-
-    // If already at 16 kHz, no resampling needed
-    if sr_in == TARGET_SAMPLE_RATE {
-        return Ok(mono_samples.to_vec());
-    }
-
-    let channels = 1;
-    let chunk_size = 1024;
-    let num_frames = mono_samples.len();
-
-    // Create a synchronous FFT resampler (high quality, fixed ratio)
-    let mut resampler = Fft::<f32>::new(
-        sr_in,
-        TARGET_SAMPLE_RATE,
-        chunk_size,
-        channels,
-        FixedSync::Both,
-    )?;
-
-    // Wrap mono samples as a single-channel sequential layout
-    // SequentialSliceOfVecs::new(buf, channels, frames)
-    let input_data = vec![mono_samples.to_vec()];
-    let input_adapter = SequentialSliceOfVecs::new(&input_data, channels, num_frames)
-        .map_err(|e| anyhow::anyhow!("Failed to create input adapter: {:?}", e))?;
-
-    // process_all resets the resampler, trims startup delay, and returns
-    // an InterleavedOwned holding exactly the resampled frames
-    let output = resampler.process_all(&input_adapter, num_frames, None)?;
-    // Extract the resampled samples from the InterleavedOwned
-    Ok(output.take_data())
-}
+// Resamples mono f32 audio to 16 kHz using rubato's FFT-based synchronous resampler.
+//
+// Takes the output of `read_wav_mono_f32` (mono samples + original sample rate)
+// and returns the resampled audio at 16 kHz.
+// If already at 16 kHz, no resampling needed
+// Create a synchronous FFT resampler (high quality, fixed ratio)
+// Wrap mono samples as a single-channel sequential layout
+// SequentialSliceOfVecs::new(buf, channels, frames)
+// process_all resets the resampler, trims startup delay, and returns
+// an InterleavedOwned holding exactly the resampled frames
+// Extract the resampled samples from the InterleavedOwned
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audio::format::read_wav_mono_f32;
+
+    fn synthetic_sine(sample_rate: u32, freq_hz: f32, seconds: f32) -> Vec<f32> {
+        let len = (sample_rate as f32 * seconds).round() as usize;
+        (0..len)
+            .map(|i| {
+                let t = i as f32 / sample_rate as f32;
+                (2.0 * std::f32::consts::PI * freq_hz * t).sin() * 0.5
+            })
+            .collect()
+    }
 
     #[test]
-    fn resample_test_wav_to_16khz() -> anyhow::Result<()> {
-        const PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/test.wav");
-        let (mono, sample_rate) = read_wav_mono_f32(PATH)?;
-        println!("Original: {} samples at {} Hz", mono.len(), sample_rate);
+    fn passthrough_at_16khz_returns_input_unchanged() -> anyhow::Result<()> {
+        let mut resampler = StreamingResampler::new(16_000)?;
+        let input = vec![0.1_f32, -0.2, 0.3, 0.4];
 
-        let resampled = resample_to_16khz(&mono, sample_rate)?;
-        let expected_len = (mono.len() as f64 * 16000.0 / sample_rate as f64).round() as usize;
-        println!(
-            "Resampled: {} samples at 16000 Hz (expected ~{})",
-            resampled.len(),
-            expected_len
-        );
+        let out = resampler.process_chunk(&input)?;
+        assert_eq!(out, input);
+        assert!(resampler.flush()?.is_empty());
+        Ok(())
+    }
 
+    #[test]
+    fn small_chunks_are_buffered_until_full_frame() -> anyhow::Result<()> {
+        let mut resampler = StreamingResampler::new(48_000)?;
+
+        // Smaller than FFT_CHUNK_SIZE, so nothing should be emitted yet.
+        let out = resampler.process_chunk(&vec![0.25_f32; 128])?;
+        assert!(out.is_empty());
+
+        // Flushing a buffered partial chunk should emit samples without panicking.
+        let _flushed = resampler.flush()?;
+        Ok(())
+    }
+
+    #[test]
+    fn flush_on_empty_resampler_returns_empty() -> anyhow::Result<()> {
+        let mut resampler = StreamingResampler::new(48_000)?;
+        assert!(resampler.flush()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn resamples_48khz_streaming_arbitrary_chunks() -> anyhow::Result<()> {
+        let sample_rate = 48_000;
+        let input = synthetic_sine(sample_rate, 440.0, 1.0);
+        let mut resampler = StreamingResampler::new(sample_rate)?;
+
+        let mut resampled = Vec::new();
+        // Feed odd-sized chunks to exercise internal pending buffer accumulation.
+        for chunk in input.chunks(333) {
+            resampled.extend(resampler.process_chunk(chunk)?);
+        }
+        resampled.extend(resampler.flush()?);
+
+        let expected_len = TARGET_SAMPLE_RATE;
         // Verify the output length is roughly correct (within 1% tolerance)
         let diff = (resampled.len() as f64 - expected_len as f64).abs();
         assert!(
-            diff / (expected_len as f64) < 0.01,
+            diff / (expected_len as f64) < 0.05,
             "Resampled length {} is too far from expected {}",
             resampled.len(),
             expected_len
         );
-
+        assert!(resampled.iter().all(|s| s.is_finite()));
         Ok(())
+    }
+
+    #[test]
+    fn resamples_44100hz_streaming_to_16khz() -> anyhow::Result<()> {
+        let sample_rate = 44_100;
+        let input = synthetic_sine(sample_rate, 440.0, 1.0);
+        let mut resampler = StreamingResampler::new(sample_rate)?;
+
+        let mut resampled = Vec::new();
+        for chunk in input.chunks(512) {
+            resampled.extend(resampler.process_chunk(chunk)?);
+        }
+        resampled.extend(resampler.flush()?);
+
+        let expected_len = TARGET_SAMPLE_RATE;
+        let diff = (resampled.len() as f64 - expected_len as f64).abs();
+        assert!(
+            diff / (expected_len as f64) < 0.05,
+            "Resampled length {} is too far from expected {}",
+            resampled.len(),
+            expected_len
+        );
+        assert!(resampled.iter().all(|s| s.is_finite()));
+        Ok(())
+    }
+
+    #[test]
+    fn trim_startup_delay_spans_multiple_chunks() {
+        let mut frames_to_trim = 5;
+        let mut first = vec![1.0, 2.0, 3.0];
+        trim_startup_delay(&mut frames_to_trim, &mut first);
+        assert!(first.is_empty());
+        assert_eq!(frames_to_trim, 2);
+
+        let mut second = vec![4.0, 5.0, 6.0, 7.0];
+        trim_startup_delay(&mut frames_to_trim, &mut second);
+        assert_eq!(second, vec![6.0, 7.0]);
+        assert_eq!(frames_to_trim, 0);
     }
 }

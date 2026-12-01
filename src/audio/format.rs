@@ -66,19 +66,72 @@ pub fn write_wav_mono(input_path: &str, output_path: &str) -> anyhow::Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+
+    fn temp_wav_path(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "vlc_controller_{}_{}.wav",
+            std::process::id(),
+            name
+        ))
+    }
 
     #[test]
-    fn read_test_wav_file() -> anyhow::Result<()> {
-        const PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/test.wav");
-        let test = read_wav_mono_f32(PATH)?;
-        println!("{:?}", test.1);
+    fn read_wav_mono_f32_downmixes_stereo_i16() -> anyhow::Result<()> {
+        let path = temp_wav_path("stereo_i16");
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: 16_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        {
+            let mut writer = hound::WavWriter::create(&path, spec)?;
+            writer.write_sample(16_384_i16)?; // 0.5
+            writer.write_sample(-16_384_i16)?; // -0.5 -> avg 0.0
+            writer.write_sample(16_384_i16)?; // 0.5
+            writer.write_sample(16_384_i16)?; // 0.5  -> avg 0.5
+            writer.finalize()?;
+        }
+
+        let (mono, sr) = read_wav_mono_f32(path.to_str().unwrap())?;
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(sr, 16_000);
+        assert_eq!(mono.len(), 2);
+        assert!(mono[0].abs() < 1e-4);
+        assert!((mono[1] - 0.5).abs() < 1e-4);
         Ok(())
     }
+
     #[test]
-    fn write_test_wav_file() -> anyhow::Result<()> {
-        const PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/test.wav");
-        const OUT_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/test_mono_nil.wav");
-        write_wav_mono(PATH,OUT_PATH)?;
+    fn write_wav_mono_outputs_mono_float_wav() -> anyhow::Result<()> {
+        let in_path = temp_wav_path("in_stereo_f32");
+        let out_path = temp_wav_path("out_mono_f32");
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: 48_000,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        {
+            let mut writer = hound::WavWriter::create(&in_path, spec)?;
+            for sample in [0.2_f32, 0.6, -0.4, 0.4] {
+                writer.write_sample(sample)?;
+            }
+            writer.finalize()?;
+        }
+
+        write_wav_mono(in_path.to_str().unwrap(), out_path.to_str().unwrap())?;
+        let (mono, sr) = read_wav_mono_f32(out_path.to_str().unwrap())?;
+
+        let _ = std::fs::remove_file(&in_path);
+        let _ = std::fs::remove_file(&out_path);
+
+        assert_eq!(sr, 48_000);
+        assert_eq!(mono.len(), 2);
+        assert!((mono[0] - 0.4).abs() < 1e-6);
+        assert!(mono[1].abs() < 1e-6);
         Ok(())
     }
 }

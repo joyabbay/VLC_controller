@@ -1,13 +1,8 @@
-#[cfg(test)]
-use std::sync::{Arc, Mutex};
-
 use anyhow::Context;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, I24, SampleFormat, SizedSample, StreamConfig, U24};
 
 //todo: handle overflows elegantly instead of just stopping
-#[cfg(test)]
-const MAX_BUFFER_SIZE: usize = 48000 * 60 * 10;
 
 //TODO: Later on refactor all anyhows to thiserror
 #[cfg(test)]
@@ -39,10 +34,7 @@ pub struct Recorder {
     //NOTE: tokio recommends using std::sync::Mutex when lock is held for brief amount of period
     // and never held across .await
     //difference between std::sync::Mutex and tokio one doesnt block the OS thread
-    #[cfg(test)]
-    buffer: Arc<Mutex<Vec<f32>>>,
     //Now we will use crossbeam-channel to write our output from capture
-    #[cfg(not(test))]
     buffer: crossbeam_channel::Sender<Vec<f32>>,
 
     // The stream stops when it is dropped, so keep it alive for as long as the
@@ -51,8 +43,6 @@ pub struct Recorder {
     //channels are usually small numbers
 
     //This is meant to be used only while testing
-    #[cfg(test)]
-    duration: Option<std::time::Duration>,
 
     channels: u16,
     sample_rate: u32,
@@ -69,23 +59,11 @@ where
 
 // Tests keep the original interleaved layout so the recorded WAV can use the
 // device's real channel count.
-#[cfg(test)]
-fn append_samples<T>(data: &[T], buffer: &Arc<Mutex<Vec<f32>>>, _channels: usize)
-where
-    T: SizedSample,
-    f32: FromSample<T>,
-{
-    // A poisoned lock means another callback panicked. Don't panic here too:
-    // audio callbacks should be as non-disruptive as possible.
-    if let Ok(mut samples) = buffer.lock() {
-        let room = MAX_BUFFER_SIZE.saturating_sub(samples.len());
-        samples.extend(data.iter().copied().map(sample_to_f32::<T>).take(room));
-    }
-}
+// A poisoned lock means another callback panicked. Don't panic here too:
+// audio callbacks should be as non-disruptive as possible.
 
 // The voice pipeline consumes mono audio. Average each interleaved frame into
 // one f32 sample and hand the completed chunk to the next stage.
-#[cfg(not(test))]
 fn append_samples<T>(data: &[T], sender: &crossbeam_channel::Sender<Vec<f32>>, channels: usize)
 where
     T: SizedSample,
@@ -114,7 +92,6 @@ fn log_stream_error(error: cpal::Error) {
 impl Recorder {
     ///Initialize the recorder for default host
     /// We need to send the channel to initialize
-    #[cfg(not(test))]
     pub fn new(channel: crossbeam_channel::Sender<Vec<f32>>) -> anyhow::Result<Self> {
         Ok(Self {
             buffer: channel,
@@ -123,18 +100,6 @@ impl Recorder {
             sample_format: SampleFormat::F32,
             //Todo: #1 use devices sample rate
             sample_rate: 44100,
-        })
-    }
-
-    #[cfg(test)]
-    fn init_with_duration(duration: Option<std::time::Duration>) -> anyhow::Result<Self> {
-        Ok(Self {
-            buffer: Arc::new(Mutex::new(Vec::<f32>::new())),
-            stream: None,
-            channels: 2,
-            sample_format: SampleFormat::F32,
-            sample_rate: 44100,
-            duration,
         })
     }
 
@@ -208,12 +173,7 @@ impl Recorder {
 
         // Tests use a bounded recording so they can inspect the captured
         // samples without having to stop the stream explicitly.
-        #[cfg(test)]
-        if let Some(duration) = self.duration.take() {
-            std::thread::sleep(duration);
-            //when stream is dropped recording stops by itself
-            self.stream = None;
-        }
+        //when stream is dropped recording stops by itself
 
         Ok(())
     }
@@ -226,35 +186,90 @@ impl Recorder {
 mod tests {
     use super::*;
 
+    // The test buffer stores normalized f32 samples, including all
+    // interleaved channels, so write them as a 32-bit float WAV.
+
     #[test]
     fn print_devices() {
         enumerate_devices().unwrap();
     }
 
     #[test]
-    fn record_wav() -> anyhow::Result<()> {
-        use hound::{WavSpec, WavWriter};
+    fn append_samples_downmixes_stereo_to_mono() {
+        let (tx, rx) = crossbeam_channel::bounded(4);
+        let stereo = [1.0_f32, -1.0, 0.5, 0.5, 0.0, 1.0];
 
-        const PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/test_nil.wav");
-        let mut recorder = Recorder::init_with_duration(Some(std::time::Duration::from_secs(20)))?;
-        recorder.start()?;
+        append_samples(&stereo, &tx, 2);
 
-        // The test buffer stores normalized f32 samples, including all
-        // interleaved channels, so write them as a 32-bit float WAV.
-        let wav_spec = WavSpec {
-            channels: recorder.channels,
-            sample_rate: recorder.sample_rate,
-            sample_format: hound::SampleFormat::Float,
-            bits_per_sample: 32,
-        };
+        let mono = rx.try_recv().expect("expected mono chunk");
+        assert_eq!(mono.len(), 3);
+        assert!((mono[0] - 0.0).abs() < 1e-6);
+        assert!((mono[1] - 0.5).abs() < 1e-6);
+        assert!((mono[2] - 0.5).abs() < 1e-6);
+    }
 
-        let mut writer = WavWriter::create(PATH, wav_spec)?;
+    #[test]
+    fn append_samples_downmixes_i16_stereo() {
+        let (tx, rx) = crossbeam_channel::bounded(4);
+        let stereo = [i16::MAX, i16::MIN, 0_i16, 0_i16];
 
-        for &sample in recorder.buffer.lock().unwrap().iter() {
-            writer.write_sample(sample)?;
-        }
+        append_samples(&stereo, &tx, 2);
 
-        writer.finalize()?;
+        let mono = rx.try_recv().expect("expected mono chunk");
+        assert_eq!(mono.len(), 2);
+        assert!(mono[0].abs() < 1e-4);
+        assert_eq!(mono[1], 0.0);
+    }
+
+    #[test]
+    fn append_samples_passes_through_mono() {
+        let (tx, rx) = crossbeam_channel::bounded(4);
+        let input = [0.1_f32, -0.2, 0.3];
+
+        append_samples(&input, &tx, 1);
+
+        let mono = rx.try_recv().expect("expected mono chunk");
+        assert_eq!(mono, input);
+    }
+
+    #[test]
+    fn append_samples_ignores_zero_channels() {
+        let (tx, rx) = crossbeam_channel::bounded(4);
+        append_samples(&[0.5_f32, 0.5], &tx, 0);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn append_samples_ignores_incomplete_trailing_frame() {
+        let (tx, rx) = crossbeam_channel::bounded(4);
+        let stereo_with_extra = [0.2_f32, 0.4, 0.8];
+
+        append_samples(&stereo_with_extra, &tx, 2);
+
+        let mono = rx.try_recv().expect("expected mono chunk");
+        assert_eq!(mono.len(), 1);
+        assert!((mono[0] - 0.3).abs() < 1e-6);
+    }
+
+    #[test]
+    fn append_samples_drops_chunk_when_channel_is_full() {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+
+        append_samples(&[0.25_f32], &tx, 1);
+        // Second send must not block or panic when the bounded channel is full.
+        append_samples(&[0.75_f32], &tx, 1);
+
+        assert_eq!(rx.try_recv().unwrap(), vec![0.25_f32]);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn recorder_new_sets_default_config() -> anyhow::Result<()> {
+        let (tx, _rx) = crossbeam_channel::bounded(4);
+        let recorder = Recorder::new(tx)?;
+        assert_eq!(recorder.sample_rate(), 44100);
+        assert_eq!(recorder.channels, 2);
+        assert!(recorder.stream.is_none());
         Ok(())
     }
 }
