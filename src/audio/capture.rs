@@ -43,7 +43,6 @@ pub struct Recorder {
     //channels are usually small numbers
 
     //This is meant to be used only while testing
-
     channels: u16,
     sample_rate: u32,
     sample_format: SampleFormat,
@@ -81,12 +80,12 @@ where
     // Don't block the real-time audio callback if the consumer is behind.
     if sender.try_send(mono).is_err() {
         //TODO: try to send everything to tracing
-        eprintln!("Audio capture channel is full; dropping chunk");
+        tracing::warn!("Audio capture channel is full; dropping chunk");
     }
 }
 
 fn log_stream_error(error: cpal::Error) {
-    eprintln!("Audio capture stream error: {error}");
+    tracing::error!("Audio capture stream error: {error}");
 }
 
 impl Recorder {
@@ -126,9 +125,10 @@ impl Recorder {
         let channels_usize = self.channels as usize;
 
         let stream_config: StreamConfig = input_config.into();
-        println!(
+        tracing::info!(
             "Starting audio capture: {:?} Hz and {:?} channels",
-            self.sample_rate, self.channels
+            self.sample_rate,
+            self.channels
         );
 
         //macro: here ty means type

@@ -76,7 +76,7 @@ impl AudioConsumer {
                         && self.last_detection.elapsed() >= COOL_DOWN_DURATION
                     {
                         self.last_detection = Instant::now();
-                        println!("Detected: {}", result.keyword);
+                        tracing::info!("Detected: {}", result.keyword);
                         self.kws.reset(&self.stream);
                     } else if !result.keyword.is_empty() {
                         self.kws.reset(&self.stream);
