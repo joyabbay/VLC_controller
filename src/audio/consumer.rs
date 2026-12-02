@@ -4,20 +4,30 @@ use anyhow::Context;
 use sherpa_onnx::{KeywordSpotter, KeywordSpotterConfig};
 
 use crate::audio::resample::{StreamingResampler, TARGET_SAMPLE_RATE};
-const MODEL_DIR: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01"
-);
-const INPUT_ACCUM_LEN: usize = 1600;
+const MODEL_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/models/kws");
+const ENCODER_FILE: &str = "encoder-epoch-12-avg-2-chunk-16-left-64.onnx";
+const DECODER_FILE: &str = "decoder-epoch-12-avg-2-chunk-16-left-64.onnx";
+const JOINER_FILE: &str = "joiner-epoch-12-avg-2-chunk-16-left-64.onnx";
+const TOKENS_FILE: &str = "tokens.txt";
+const KEYWORDS_FILE: &str = "keywords.txt";
+const KWS_PROVIDER: &str = "cpu";
+const KWS_NUM_THREADS: i32 = 1;
+
+const KWS_CHUNK_SAMPLES: usize = 1600;
 const COOL_DOWN_DURATION: std::time::Duration = std::time::Duration::from_millis(1000);
+
+enum PipelineState {
+    Capturing,
+    Listening,
+}
 pub struct AudioConsumer {
     rx: crossbeam_channel::Receiver<Vec<f32>>,
     resampler: StreamingResampler,
     kws: KeywordSpotter,
     input_accum: Vec<f32>,
-    output_accum: Vec<f32>,
     last_detection: Instant,
-    stream: sherpa_onnx::OnlineStream,
+    kws_stream: sherpa_onnx::OnlineStream,
+    state: PipelineState,
 }
 
 impl AudioConsumer {
@@ -27,31 +37,25 @@ impl AudioConsumer {
     ) -> anyhow::Result<Self> {
         let mut config = KeywordSpotterConfig::default();
 
-        config.model_config.transducer.encoder = Some(format!(
-            "{MODEL_DIR}/encoder-epoch-12-avg-2-chunk-16-left-64.onnx"
-        ));
-        config.model_config.transducer.decoder = Some(format!(
-            "{MODEL_DIR}/decoder-epoch-12-avg-2-chunk-16-left-64.onnx"
-        ));
-        config.model_config.transducer.joiner = Some(format!(
-            "{MODEL_DIR}/joiner-epoch-12-avg-2-chunk-16-left-64.onnx"
-        ));
-        config.model_config.tokens = Some(format!("{MODEL_DIR}/tokens.txt"));
-        config.model_config.provider = Some("cpu".to_string());
-        config.model_config.num_threads = 1;
-        config.keywords_file = Some(format!("{MODEL_DIR}/keywords.txt"));
+        config.model_config.transducer.encoder = Some(format!("{MODEL_DIR}/{ENCODER_FILE}"));
+        config.model_config.transducer.decoder = Some(format!("{MODEL_DIR}/{DECODER_FILE}"));
+        config.model_config.transducer.joiner = Some(format!("{MODEL_DIR}/{JOINER_FILE}"));
+        config.model_config.tokens = Some(format!("{MODEL_DIR}/{TOKENS_FILE}"));
+        config.model_config.provider = Some(KWS_PROVIDER.to_string());
+        config.model_config.num_threads = KWS_NUM_THREADS;
+        config.keywords_file = Some(format!("{MODEL_DIR}/{KEYWORDS_FILE}"));
 
         let kws = KeywordSpotter::create(&config).context("Failed to create keyword spotter")?;
-        let stream = kws.create_stream();
+        let kws_stream = kws.create_stream();
 
         Ok(Self {
             rx,
             resampler: StreamingResampler::new(sample_rate)?,
             kws,
             input_accum: Vec::new(),
-            output_accum: Vec::new(),
             last_detection: Instant::now(),
-            stream,
+            kws_stream,
+            state: PipelineState::Listening,
         })
     }
     pub fn run(&mut self) -> anyhow::Result<()> {
@@ -61,25 +65,25 @@ impl AudioConsumer {
             let resampled = self.resampler.process_chunk(&chunk)?;
             self.input_accum.extend_from_slice(&resampled);
 
-            while self.input_accum.len() > INPUT_ACCUM_LEN {
-                let kws_chunk: Vec<f32> = self.input_accum.drain(..INPUT_ACCUM_LEN).collect();
+            while self.input_accum.len() >= KWS_CHUNK_SAMPLES {
+                let kws_chunk: Vec<f32> = self.input_accum.drain(..KWS_CHUNK_SAMPLES).collect();
                 // `chunk` was resampled to 16 kHz above; tell sherpa the rate
                 // of the data we are actually handing it, not the device rate.
-                self.stream
+                self.kws_stream
                     .accept_waveform(TARGET_SAMPLE_RATE as i32, &kws_chunk);
-                while self.kws.is_ready(&self.stream) {
-                    self.kws.decode(&self.stream);
+                while self.kws.is_ready(&self.kws_stream) {
+                    self.kws.decode(&self.kws_stream);
                 }
                 //TODO: This print is temporary and remove it after it is proven working
-                if let Some(result) = self.kws.get_result(&self.stream) {
+                if let Some(result) = self.kws.get_result(&self.kws_stream) {
                     if !result.keyword.is_empty()
                         && self.last_detection.elapsed() >= COOL_DOWN_DURATION
                     {
                         self.last_detection = Instant::now();
                         tracing::info!("Detected: {}", result.keyword);
-                        self.kws.reset(&self.stream);
+                        self.kws.reset(&self.kws_stream);
                     } else if !result.keyword.is_empty() {
-                        self.kws.reset(&self.stream);
+                        self.kws.reset(&self.kws_stream);
                     }
                 }
             }
@@ -122,8 +126,8 @@ mod tests {
         // `run()` loops on `rx.recv()?`, so channel disconnect terminates it with Err.
         assert!(result.is_err());
         assert!(
-            remaining <= INPUT_ACCUM_LEN,
-            "expected remaining buffered samples ({remaining}) <= {INPUT_ACCUM_LEN}"
+            remaining <= KWS_CHUNK_SAMPLES,
+            "expected remaining buffered samples ({remaining}) <= {KWS_CHUNK_SAMPLES}"
         );
         Ok(())
     }

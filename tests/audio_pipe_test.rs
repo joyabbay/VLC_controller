@@ -108,9 +108,7 @@ fn live_pipeline_prints_detections() -> anyhow::Result<()> {
         .start()
         .context("failed to start microphone capture")?;
     let input_rate = recorder.sample_rate();
-    println!(
-        "Capturing at {input_rate} Hz for {seconds}s. Say a wake word (e.g. ALEXA) now..."
-    );
+    println!("Capturing at {input_rate} Hz for {seconds}s. Say a wake word (e.g. ALEXA) now...");
 
     let (consumer_tx, consumer_rx) = crossbeam_channel::bounded::<Vec<f32>>(10);
     let mut consumer =
@@ -153,3 +151,4 @@ fn live_pipeline_prints_detections() -> anyhow::Result<()> {
     );
     Ok(())
 }
+//ctrlc handling,clean up all neatly
