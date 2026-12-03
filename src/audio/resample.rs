@@ -52,7 +52,7 @@ impl StreamingResampler {
 
         while self.pending.len() >= needed {
             let chunk: Vec<f32> = self.pending.drain(..needed).collect();
-            let mut samples = process_full_chunk(resampler, &chunk, None)?;
+            let mut samples = process_full_chunk(resampler, chunk, None)?;
             trim_startup_delay(&mut self.frames_to_trim, &mut samples);
             output.append(&mut samples);
         }
@@ -60,6 +60,7 @@ impl StreamingResampler {
         Ok(output)
     }
 
+    #[allow(dead_code)]
     pub fn flush(&mut self) -> anyhow::Result<Vec<f32>> {
         if self.resampler.is_none() {
             self.pending.clear();
@@ -83,7 +84,7 @@ impl StreamingResampler {
             ..Default::default()
         };
 
-        let mut samples = process_full_chunk(resampler, &chunk, Some(&indexing))?;
+        let mut samples = process_full_chunk(resampler, chunk, Some(&indexing))?;
         trim_startup_delay(&mut self.frames_to_trim, &mut samples);
         Ok(samples)
     }
@@ -101,12 +102,13 @@ fn trim_startup_delay(frames_to_trim: &mut usize, samples: &mut Vec<f32>) {
 
 fn process_full_chunk(
     resampler: &mut Fft<f32>,
-    samples: &[f32],
+    samples: Vec<f32>,
     indexing: Option<&Indexing>,
 ) -> anyhow::Result<Vec<f32>> {
     let channels = 1;
-    let input_data = vec![samples.to_vec()];
-    let input = SequentialSliceOfVecs::new(&input_data, channels, samples.len())
+    let frames = samples.len();
+    let input_data = [samples];
+    let input = SequentialSliceOfVecs::new(&input_data, channels, frames)
         .map_err(|error| anyhow::anyhow!("Failed to create input adapter: {error:?}"))?;
     let output = resampler.process(&input, indexing)?;
     Ok(output.take_data())

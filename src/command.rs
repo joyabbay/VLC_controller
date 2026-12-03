@@ -12,6 +12,7 @@ pub enum VlcCommand {
     VolumeDown,
 
     Seek(u32),
+    SeekRelative(i32),
 
     FullScreen(bool),
 
@@ -43,8 +44,9 @@ impl fmt::Display for VlcCommand {
             Self::VolumeUp => write!(f, "volup"),
             Self::VolumeDown => write!(f, "voldown"),
 
-            // rc.lua's `seek` takes an absolute position in seconds.
+            // rc.lua's `seek` takes an absolute position in seconds or a signed `+N`/`-N` offset.
             Self::Seek(seconds) => write!(f, "seek {seconds}"),
+            Self::SeekRelative(offset) => write!(f, "seek {offset:+}"),
 
             // `fullscreen` can either toggle or take on/off.
             Self::FullScreen(true) => write!(f, "fullscreen on"),

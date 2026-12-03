@@ -1,6 +1,8 @@
 use anyhow::Context;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{FromSample, I24, SampleFormat, SizedSample, StreamConfig, U24};
+use cpal::{FromSample, I24, SampleFormat, SizedSample, StreamConfig, SupportedStreamConfig, U24};
+
+use crate::constants::audio::TARGET_SAMPLE_RATE;
 
 //todo: handle overflows elegantly instead of just stopping
 
@@ -71,17 +73,44 @@ where
     if channels == 0 {
         return;
     }
-    //No need of seperately using `format.rs` leave that for test only
-    let mono: Vec<f32> = data
-        .chunks_exact(channels)
-        .map(|frame| frame.iter().copied().map(sample_to_f32::<T>).sum::<f32>() / channels as f32)
-        .collect();
+
+    let mono: Vec<f32> = if channels == 1 {
+        data.iter().copied().map(sample_to_f32::<T>).collect()
+    } else {
+        let inv_channels = 1.0 / channels as f32;
+        data.chunks_exact(channels)
+            .map(|frame| frame.iter().copied().map(sample_to_f32::<T>).sum::<f32>() * inv_channels)
+            .collect()
+    };
 
     // Don't block the real-time audio callback if the consumer is behind.
     if sender.try_send(mono).is_err() {
-        //TODO: try to send everything to tracing
         tracing::warn!("Audio capture channel is full; dropping chunk");
     }
+}
+
+fn select_input_config(device: &cpal::Device) -> anyhow::Result<SupportedStreamConfig> {
+    let target_rate = TARGET_SAMPLE_RATE as u32;
+    if let Ok(configs) = device.supported_input_configs() {
+        let preferred = configs
+            .filter(|range| range.contains_rate(target_rate))
+            .max_by_key(|range| {
+                (
+                    range.channels() == 1,
+                    range.sample_format() == SampleFormat::F32,
+                    range.sample_format() == SampleFormat::I16,
+                )
+            })
+            .map(|range| range.with_sample_rate(target_rate));
+
+        if let Some(config) = preferred {
+            return Ok(config);
+        }
+    }
+
+    device
+        .default_input_config()
+        .context("No default input config found")
 }
 
 fn log_stream_error(error: cpal::Error) {
@@ -114,9 +143,7 @@ impl Recorder {
         } else {
             anyhow::bail!("No default input device found for host");
         };
-        let input_config = input_device
-            .default_input_config()
-            .context("No default input config found")?;
+        let input_config = select_input_config(&input_device)?;
 
         self.sample_rate = input_config.sample_rate();
         self.channels = input_config.channels();

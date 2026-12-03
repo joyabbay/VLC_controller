@@ -23,6 +23,24 @@ FILES = [
         "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-en-2023-06-26.tar.bz2",
         "is_archive": True,
     },
+    {
+        "target": "moonshine",
+        "archive_dir": "sherpa-onnx-moonshine-base-en-quantized-2026-02-27",
+        "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-moonshine-base-en-quantized-2026-02-27.tar.bz2",
+        "is_archive": True,
+    },
+    {
+        "target": "whisper",
+        "archive_dir": "sherpa-onnx-whisper-base.en",
+        "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-whisper-base.en.tar.bz2",
+        "is_archive": True,
+    },
+    {
+        "target": "sense_voice",
+        "archive_dir": "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17",
+        "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2",
+        "is_archive": True,
+    },
 ]
 
 

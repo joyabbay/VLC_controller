@@ -13,9 +13,10 @@ use crate::constants::parser::{
     FUZZY_MIN_WORD_LEN, FUZZY_THRESHOLD, MAX_VOLUME_PERCENT, RC_VOLUME_100_PERCENT,
 };
 
-/// Conversational filler words dropped during normalization.
+/// Conversational filler and wake words dropped during normalization.
 const FILLER_WORDS: &[&str] = &[
-    "please", "uh", "um", "hey", "okay", "ok", "can", "you", "could", "just", "now", "vlc","alexa"
+    "please", "uh", "um", "hey", "okay", "ok", "can", "you", "could", "just", "now", "vlc",
+    "alexa", "jarvis", "siri", "google",
 ];
 
 /// Canonical command keywords eligible for fuzzy correction in pass 2.
@@ -25,8 +26,11 @@ const FUZZY_KEYWORDS: &[&str] = &[
     "resume",
     "previous",
     "volume",
+    "unmute",
     "louder",
     "quieter",
+    "rewind",
+    "forward",
     "fullscreen",
     "faster",
     "slower",
@@ -94,6 +98,7 @@ fn collapse_compounds(tokens: &[&str]) -> Vec<String> {
                 ("vol", "up") => Some("volup"),
                 ("vol", "down") => Some("voldown"),
                 ("un", "pause") => Some("unpause"),
+                ("un", "mute") => Some("unmute"),
                 ("shut", "down") => Some("shutdown"),
                 ("go", "to") => Some("goto"),
                 _ => None,
@@ -115,6 +120,9 @@ fn match_rules(words: &[&str]) -> Option<VlcCommand> {
     let has_any = |targets: &[&str]| targets.iter().any(|t| words.contains(t));
 
     // 1. Volume
+    if has("unmute") {
+        return Some(VlcCommand::SetVolume(RC_VOLUME_100_PERCENT));
+    }
     if has_any(&["mute", "silence"]) {
         return Some(VlcCommand::SetVolume(0));
     }
@@ -150,7 +158,24 @@ fn match_rules(words: &[&str]) -> Option<VlcCommand> {
         return Some(VlcCommand::FullScreen(true));
     }
 
-    // 3. Seek (checked before Next/Previous so "skip to one minute" seeks)
+    // 3. Seek (relative offsets checked before absolute seek, speed, and track navigation)
+    let is_backward_seek =
+        has_any(&["rewind", "backward", "backwards"]) || (has("back") && !has("track"));
+    if is_backward_seek {
+        if let Some(seconds) = parse_duration(words) {
+            let clamped = i32::try_from(seconds).unwrap_or(i32::MAX);
+            return Some(VlcCommand::SeekRelative(clamped.saturating_neg()));
+        }
+    }
+    let is_forward_seek =
+        has_any(&["forward", "ahead"]) || (has("skip") && !has("to") && !has("track"));
+    if is_forward_seek {
+        if let Some(seconds) = parse_duration(words) {
+            let clamped = i32::try_from(seconds).unwrap_or(i32::MAX);
+            return Some(VlcCommand::SeekRelative(clamped));
+        }
+    }
+
     let is_seek_phrase = has_any(&["seek", "jump", "goto"]) || (has("skip") && has("to"));
     if is_seek_phrase {
         if let Some(seconds) = parse_duration(words) {
@@ -530,6 +555,9 @@ mod tests {
             ("TURN IT DOWN", Some(VlcCommand::VolumeDown)),
             ("QUIETER", Some(VlcCommand::VolumeDown)),
             ("MUTE", Some(VlcCommand::SetVolume(0))),
+            ("UNMUTE", Some(VlcCommand::SetVolume(256))),
+            ("UN MUTE", Some(VlcCommand::SetVolume(256))),
+            ("JARVIS UN MUTE PLEASE", Some(VlcCommand::SetVolume(256))),
             ("SET VOLUME TO ZERO", Some(VlcCommand::SetVolume(0))),
             ("SET VOLUME TO FIFTY PERCENT", Some(VlcCommand::SetVolume(128))),
             ("VOLUME SEVENTY FIVE", Some(VlcCommand::SetVolume(192))),
@@ -564,12 +592,20 @@ mod tests {
             ),
             ("seek 1:30", Some(VlcCommand::Seek(90))),
             ("seek 1:02:03", Some(VlcCommand::Seek(3723))),
+            ("SKIP TEN SECONDS", Some(VlcCommand::SeekRelative(10))),
+            ("SKIP FORWARD THIRTY SECONDS", Some(VlcCommand::SeekRelative(30))),
+            ("FAST FORWARD ONE MINUTE", Some(VlcCommand::SeekRelative(60))),
+            ("REWIND FIFTEEN SECONDS", Some(VlcCommand::SeekRelative(-15))),
+            ("GO BACK THIRTY SECONDS", Some(VlcCommand::SeekRelative(-30))),
             ("SEEK", None),
         ];
 
         for (input, expected) in cases {
             assert_eq!(parse_command(input), expected, "input: {input:?}");
         }
+
+        assert_eq!(VlcCommand::SeekRelative(10).to_string(), "seek +10");
+        assert_eq!(VlcCommand::SeekRelative(-30).to_string(), "seek -30");
     }
 
     #[test]
