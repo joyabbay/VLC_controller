@@ -264,7 +264,7 @@ impl AudioConsumer {
         if partial_grew {
             self.asr_last_partial = partial_text.clone();
         }
-        let active_speech = is_speech || partial_grew;
+        let parsed_partial = VlcCommand::from_speech(&partial_text);
 
         let peak = chunk.iter().fold(0.0_f32, |acc, &s| acc.max(s.abs()));
         tracing::debug!(
@@ -277,38 +277,58 @@ impl AudioConsumer {
 
         self.asr_total_duration += kws::CHUNK_DURATION;
 
-        let silence_done = if active_speech {
+        // Only reset the silence timer on actual VAD speech — or on the first
+        // ASR transcript growth if VAD missed speech. Delayed ASR updates after
+        // the user already stopped speaking must not restart the silence countdown.
+        let reset_silence = is_speech || (partial_grew && !self.asr_heard_speech);
+        let mut early_dispatch = false;
+        let silence_done = if reset_silence {
             self.asr_heard_speech = true;
             self.asr_silence_start = None;
             false
         } else {
             let start = *self.asr_silence_start.get_or_insert_with(Instant::now);
-            let timeout = if self.asr_heard_speech {
-                asr::SILENCE_TIMEOUT
+            let elapsed = start.elapsed();
+            if self.asr_heard_speech
+                && parsed_partial
+                    .as_ref()
+                    .is_some_and(Self::is_early_dispatchable)
+                && elapsed >= asr::EARLY_DISPATCH_SILENCE
+            {
+                early_dispatch = true;
+                true
             } else {
-                asr::INITIAL_SPEECH_TIMEOUT
-            };
-            start.elapsed() >= timeout
+                let timeout = if self.asr_heard_speech {
+                    asr::SILENCE_TIMEOUT
+                } else {
+                    asr::INITIAL_SPEECH_TIMEOUT
+                };
+                elapsed >= timeout
+            }
         };
         let timed_out = self.asr_total_duration >= asr::MAX_CAPTURE_DURATION;
 
         if silence_done || endpoint || timed_out {
-            // Feed trailing silence so streaming Zipformer flushes right-context frames
-            // for short utterances before `input_finished()`.
-            let tail_padding = vec![0.0_f32; asr::TAIL_PADDING_SAMPLES];
-            stream.accept_waveform(audio::TARGET_SAMPLE_RATE as i32, &tail_padding);
-            stream.input_finished();
-            while self.asr_recognizer.is_ready(stream) {
-                self.asr_recognizer.decode(stream);
-            }
-            let text = self
-                .asr_recognizer
-                .get_result(stream)
-                .map(|result| result.text.trim().to_string())
-                .unwrap_or_default();
+            let text = if early_dispatch {
+                partial_text
+            } else {
+                // Feed trailing silence so streaming Zipformer flushes right-context
+                // frames for short utterances before `input_finished()`.
+                let tail_padding = vec![0.0_f32; asr::TAIL_PADDING_SAMPLES];
+                stream.accept_waveform(audio::TARGET_SAMPLE_RATE as i32, &tail_padding);
+                stream.input_finished();
+                while self.asr_recognizer.is_ready(stream) {
+                    self.asr_recognizer.decode(stream);
+                }
+                self.asr_recognizer
+                    .get_result(stream)
+                    .map(|result| result.text.trim().to_string())
+                    .unwrap_or_default()
+            };
 
             tracing::debug!(
                 silence_done,
+                early_dispatch,
                 endpoint,
                 timed_out,
                 text = %text,
@@ -319,6 +339,25 @@ impl AudioConsumer {
             }
             self.finish_capture();
         }
+    }
+
+    /// Commands that are complete on their own and cannot be extended by
+    /// trailing words (unlike `"play next"`, `"full screen off"`, `"volume 50"`,
+    /// or `"seek 1 minute 30"`).
+    fn is_early_dispatchable(cmd: &VlcCommand) -> bool {
+        matches!(
+            cmd,
+            VlcCommand::Pause
+                | VlcCommand::Next
+                | VlcCommand::Previous
+                | VlcCommand::VolumeUp
+                | VlcCommand::VolumeDown
+                | VlcCommand::SetVolume(0)
+                | VlcCommand::FullScreen(false)
+                | VlcCommand::Faster
+                | VlcCommand::Slower
+                | VlcCommand::NormalSpeed
+        )
     }
 
     /// Transition: Capturing → Listening.
@@ -470,6 +509,28 @@ mod tests {
         assert_eq!(consumer.drain_pending(), 5);
         assert_eq!(consumer.drain_pending(), 0);
         Ok(())
+    }
+
+    #[test]
+    fn early_dispatch_skips_prefix_ambiguous_commands() {
+        assert!(AudioConsumer::is_early_dispatchable(&VlcCommand::Pause));
+        assert!(AudioConsumer::is_early_dispatchable(&VlcCommand::VolumeUp));
+        assert!(AudioConsumer::is_early_dispatchable(&VlcCommand::SetVolume(
+            0
+        )));
+        assert!(AudioConsumer::is_early_dispatchable(
+            &VlcCommand::FullScreen(false)
+        ));
+
+        assert!(!AudioConsumer::is_early_dispatchable(&VlcCommand::Play));
+        assert!(!AudioConsumer::is_early_dispatchable(
+            &VlcCommand::FullScreen(true)
+        ));
+        assert!(!AudioConsumer::is_early_dispatchable(
+            &VlcCommand::SetVolume(128)
+        ));
+        assert!(!AudioConsumer::is_early_dispatchable(&VlcCommand::Seek(30)));
+        assert!(!AudioConsumer::is_early_dispatchable(&VlcCommand::Quit));
     }
 
     #[test]

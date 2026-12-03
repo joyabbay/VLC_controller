@@ -34,7 +34,7 @@ pub mod asr {
     pub const TOKENS_FILE: &str = "tokens.txt";
     pub const HOTWORDS_FILE: &str = "hotwords.txt";
     pub const PROVIDER: &str = "cpu";
-    pub const NUM_THREADS: i32 = 2;
+    pub const NUM_THREADS: i32 = 4;
     pub const DECODING_METHOD: &str = "modified_beam_search";
     pub const MAX_ACTIVE_PATHS: i32 = 4;
     pub const HOTWORDS_SCORE: f32 = 1.5;
@@ -48,12 +48,15 @@ pub mod asr {
     /// How long to wait for the user to start speaking after the wake word.
     pub const INITIAL_SPEECH_TIMEOUT: Duration = Duration::from_secs(3);
     /// End the command after this much continuous silence once speech has started.
-    pub const SILENCE_TIMEOUT: Duration = Duration::from_millis(800);
+    pub const SILENCE_TIMEOUT: Duration = Duration::from_millis(450);
+    /// Shorter silence guard when VAD is quiet and an unambiguous command is
+    /// already parsed from the partial transcript.
+    pub const EARLY_DISPATCH_SILENCE: Duration = Duration::from_millis(150);
     /// Hard cap on how long a single command capture may run.
     pub const MAX_CAPTURE_DURATION: Duration = Duration::from_secs(5);
-    /// Trailing silence (0.5 s) fed before `input_finished()` so streaming Zipformer
+    /// Trailing silence (0.3 s) fed before `input_finished()` so streaming Zipformer
     /// flushes right-context frames on short commands.
-    pub const TAIL_PADDING_SAMPLES: usize = super::audio::TARGET_SAMPLE_RATE / 2;
+    pub const TAIL_PADDING_SAMPLES: usize = (super::audio::TARGET_SAMPLE_RATE * 3) / 10;
 }
 
 pub mod vad {
@@ -63,8 +66,8 @@ pub mod vad {
     pub const NUM_THREADS: i32 = 1;
     /// Speech probability above which a window counts as speech.
     pub const THRESHOLD: f32 = 0.35;
-    /// Kept short: the consumer does its own silence timing (`asr::SILENCE_TIMEOUT`).
-    pub const MIN_SILENCE_DURATION: f32 = 0.25;
+    /// Kept short so `vad.detected()` drops promptly when the user stops speaking.
+    pub const MIN_SILENCE_DURATION: f32 = 0.1;
     pub const MIN_SPEECH_DURATION: f32 = 0.1;
     pub const MAX_SPEECH_DURATION: f32 = 20.0;
     /// Silero VAD expects 512-sample windows at 16 kHz.
