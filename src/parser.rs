@@ -499,6 +499,8 @@ mod tests {
     fn parses_playback_and_navigation_commands() {
         let cases = [
             ("PLAY", Some(VlcCommand::Play)),
+            ("ALEXA PAUSE", Some(VlcCommand::Pause)),
+            ("ALEXA SET VOLUME TO FIFTY", Some(VlcCommand::SetVolume(128))),
             ("please resume", Some(VlcCommand::Play)),
             ("unpause", Some(VlcCommand::Play)),
             ("UN PAUSE", Some(VlcCommand::Play)),

@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
@@ -26,6 +27,7 @@ pub struct AudioConsumer {
     state: PipelineState,
     vad: VoiceActivityDetector,
     vad_accum: Vec<f32>,
+    pre_buffer: VecDeque<Vec<f32>>,
 
     //asr-related variables
     asr_recognizer: OnlineRecognizer,
@@ -68,6 +70,9 @@ impl AudioConsumer {
         config.model_config.provider = Some(asr::PROVIDER.to_string());
         config.model_config.num_threads = asr::NUM_THREADS;
         config.decoding_method = Some(asr::DECODING_METHOD.to_string());
+        config.max_active_paths = asr::MAX_ACTIVE_PATHS;
+        config.hotwords_file = Some(format!("{}/{}", asr::MODEL_DIR, asr::HOTWORDS_FILE));
+        config.hotwords_score = asr::HOTWORDS_SCORE;
         config.enable_endpoint = true;
         config.rule1_min_trailing_silence = asr::RULE1_MIN_TRAILING_SILENCE;
         config.rule2_min_trailing_silence = asr::RULE2_MIN_TRAILING_SILENCE;
@@ -117,6 +122,7 @@ impl AudioConsumer {
             state: PipelineState::Listening,
             vad,
             vad_accum: Vec::new(),
+            pre_buffer: VecDeque::with_capacity(asr::PRE_BUFFER_CHUNKS),
             asr_recognizer,
             asr_stream: None,
             asr_heard_speech: false,
@@ -124,6 +130,16 @@ impl AudioConsumer {
             asr_silence_start: None,
             asr_total_duration: Duration::ZERO,
         })
+    }
+
+    /// Discards any audio chunks already queued in `self.rx` (for example,
+    /// stale startup audio accumulated while ONNX models were loading).
+    pub fn drain_pending(&self) -> usize {
+        let mut drained = 0;
+        while self.rx.try_recv().is_ok() {
+            drained += 1;
+        }
+        drained
     }
 
     pub fn run(&mut self, tx: mpsc::Sender<VlcCommand>) -> anyhow::Result<()> {
@@ -146,6 +162,11 @@ impl AudioConsumer {
     /// Feeds one 100 ms chunk to the keyword spotter and switches to
     /// `Capturing` when a wake word is detected outside the cool-down window.
     fn process_listening(&mut self, chunk: &[f32]) {
+        if self.pre_buffer.len() >= asr::PRE_BUFFER_CHUNKS {
+            self.pre_buffer.pop_front();
+        }
+        self.pre_buffer.push_back(chunk.to_vec());
+
         // `chunk` was resampled to 16 kHz; tell sherpa the rate of the data we
         // are actually handing it, not the device rate.
         self.kws_stream
@@ -171,15 +192,38 @@ impl AudioConsumer {
 
     /// Transition: Listening → Capturing.
     fn start_capture(&mut self) {
-        self.asr_stream = Some(self.asr_recognizer.create_stream());
+        let stream = self.asr_recognizer.create_stream();
+        // Replay the rolling pre-buffer so words spoken immediately after the
+        // wake word (during KWS detection latency) are not lost.
+        let pre_chunks = self.pre_buffer.len();
+        for buffered in self.pre_buffer.drain(..) {
+            stream.accept_waveform(audio::TARGET_SAMPLE_RATE as i32, &buffered);
+        }
+        while self.asr_recognizer.is_ready(&stream) {
+            self.asr_recognizer.decode(&stream);
+        }
+        let pre_partial = self
+            .asr_recognizer
+            .get_result(&stream)
+            .map(|result| result.text.trim().to_string())
+            .unwrap_or_default();
+
+        // Only count pre-buffered speech as a heard command if it already parses
+        // as a command; a leaked wake word alone should not shorten the initial wait.
+        self.asr_heard_speech = VlcCommand::from_speech(&pre_partial).is_some();
+        self.asr_last_partial = pre_partial;
+        self.asr_stream = Some(stream);
         self.vad_accum.clear();
-        self.asr_heard_speech = false;
-        self.asr_last_partial.clear();
         self.asr_silence_start = None;
         self.asr_total_duration = Duration::ZERO;
         self.vad.reset();
         self.state = PipelineState::Capturing;
-        tracing::debug!("Entering capture");
+        tracing::debug!(
+            pre_chunks,
+            pre_partial = %self.asr_last_partial,
+            heard_speech = self.asr_heard_speech,
+            "Entering capture"
+        );
     }
 
     /// Feeds one 100 ms chunk to the ASR stream and ends the command on
@@ -281,6 +325,7 @@ impl AudioConsumer {
     fn finish_capture(&mut self) {
         self.asr_stream = None;
         self.vad_accum.clear();
+        self.pre_buffer.clear();
         self.asr_heard_speech = false;
         self.asr_last_partial.clear();
         self.asr_silence_start = None;
@@ -373,6 +418,57 @@ mod tests {
             saw_partial,
             "expected ASR to produce non-empty partial transcript on 0.wav"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn rolling_pre_buffer_recovers_words_after_wake_word() -> anyhow::Result<()> {
+        let path = format!("{}/test_wavs/2_keyword_once.wav", kws::MODEL_DIR);
+        let (samples, sample_rate) = crate::audio::format::read_wav_mono_f32(&path)?;
+        let mut resampler = StreamingResampler::new(sample_rate)?;
+        let mut resampled = Vec::new();
+        for chunk in samples.chunks(1024) {
+            resampled.extend(resampler.process_chunk(chunk)?);
+        }
+        resampled.extend(resampler.flush()?);
+        resampled.extend(vec![0.0_f32; audio::TARGET_SAMPLE_RATE * 3 / 2]);
+
+        let (_tx, rx) = crossbeam_channel::bounded::<Vec<f32>>(1);
+        let (cmd_tx, _cmd_rx) = mpsc::channel(4);
+        let mut consumer = AudioConsumer::init(rx, sample_rate)?;
+        consumer.last_detection = Instant::now() - kws::COOL_DOWN_DURATION * 2;
+
+        let mut best_partial = String::new();
+        for chunk in resampled.chunks_exact(kws::CHUNK_SAMPLES) {
+            match consumer.state {
+                PipelineState::Listening => consumer.process_listening(chunk),
+                PipelineState::Capturing => {
+                    consumer.process_capturing(chunk, &cmd_tx);
+                    if consumer.asr_last_partial.len() > best_partial.len() {
+                        best_partial = consumer.asr_last_partial.clone();
+                    }
+                }
+            }
+        }
+
+        // Without the pre-buffer, KWS latency drops "WHAT IS" from
+        // "ALEXA WHAT IS THE WEATHER FORECAST FOR TO DAY".
+        assert!(
+            best_partial.contains("WHAT") && best_partial.contains("WEATHER"),
+            "expected pre-buffer to recover 'WHAT ... WEATHER', got: {best_partial:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn drain_pending_discards_queued_chunks() -> anyhow::Result<()> {
+        let (tx, rx) = crossbeam_channel::bounded::<Vec<f32>>(8);
+        for _ in 0..5 {
+            tx.send(vec![0.0_f32; 160])?;
+        }
+        let consumer = AudioConsumer::init(rx, 16_000)?;
+        assert_eq!(consumer.drain_pending(), 5);
+        assert_eq!(consumer.drain_pending(), 0);
         Ok(())
     }
 

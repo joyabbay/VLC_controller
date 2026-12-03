@@ -1,6 +1,9 @@
 pub mod audio {
     pub const TARGET_SAMPLE_RATE: usize = 16_000;
     pub const FFT_CHUNK_SIZE: usize = 1024;
+    /// Bounded crossbeam channel capacity (~2.5 s at 10 ms/chunk) so startup
+    /// model loading doesn't drop chunks before the consumer thread starts.
+    pub const CAPTURE_CHANNEL_CAPACITY: usize = 256;
 }
 
 pub mod kws {
@@ -29,13 +32,19 @@ pub mod asr {
     pub const DECODER_FILE: &str = "decoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx";
     pub const JOINER_FILE: &str = "joiner-epoch-99-avg-1-chunk-16-left-128.int8.onnx";
     pub const TOKENS_FILE: &str = "tokens.txt";
+    pub const HOTWORDS_FILE: &str = "hotwords.txt";
     pub const PROVIDER: &str = "cpu";
     pub const NUM_THREADS: i32 = 2;
-    pub const DECODING_METHOD: &str = "greedy_search";
+    pub const DECODING_METHOD: &str = "modified_beam_search";
+    pub const MAX_ACTIVE_PATHS: i32 = 4;
+    pub const HOTWORDS_SCORE: f32 = 1.5;
     pub const FEATURE_DIM: i32 = 80;
     pub const RULE1_MIN_TRAILING_SILENCE: f32 = 3.0;
     pub const RULE2_MIN_TRAILING_SILENCE: f32 = 1.2;
     pub const RULE3_MIN_UTTERANCE_LENGTH: f32 = 20.0;
+    /// How many 100 ms chunks to keep in a rolling pre-buffer during `Listening`
+    /// and replay into ASR when a wake word fires (~600 ms).
+    pub const PRE_BUFFER_CHUNKS: usize = 6;
     /// How long to wait for the user to start speaking after the wake word.
     pub const INITIAL_SPEECH_TIMEOUT: Duration = Duration::from_secs(3);
     /// End the command after this much continuous silence once speech has started.
