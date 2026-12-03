@@ -1,6 +1,6 @@
 use std::fmt;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VlcCommand {
     Play,
     Pause,
@@ -20,6 +20,13 @@ pub enum VlcCommand {
     NormalSpeed,
 
     Quit,
+}
+
+impl VlcCommand {
+    /// Parses a raw ASR transcription or natural-language command string into a [`VlcCommand`].
+    pub fn from_speech(text: &str) -> Option<Self> {
+        crate::parser::parse_command(text)
+    }
 }
 
 impl fmt::Display for VlcCommand {

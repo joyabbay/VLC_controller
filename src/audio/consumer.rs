@@ -5,8 +5,10 @@ use sherpa_onnx::{
     KeywordSpotter, KeywordSpotterConfig, OnlineRecognizer, OnlineRecognizerConfig, OnlineStream,
     VadModelConfig, VoiceActivityDetector,
 };
+use tokio::sync::mpsc;
 
 use crate::audio::resample::StreamingResampler;
+use crate::command::VlcCommand;
 use crate::constants::{asr, audio, kws, vad};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,11 +25,13 @@ pub struct AudioConsumer {
     kws_stream: OnlineStream,
     state: PipelineState,
     vad: VoiceActivityDetector,
+    vad_accum: Vec<f32>,
 
     //asr-related variables
     asr_recognizer: OnlineRecognizer,
     asr_stream: Option<OnlineStream>,
-    asr_buffer: Vec<f32>,
+    asr_heard_speech: bool,
+    asr_last_partial: String,
     asr_silence_start: Option<Instant>,
     asr_total_duration: Duration,
 }
@@ -112,15 +116,17 @@ impl AudioConsumer {
             kws_stream,
             state: PipelineState::Listening,
             vad,
+            vad_accum: Vec::new(),
             asr_recognizer,
             asr_stream: None,
-            asr_buffer: Vec::new(),
+            asr_heard_speech: false,
+            asr_last_partial: String::new(),
             asr_silence_start: None,
             asr_total_duration: Duration::ZERO,
         })
     }
 
-    pub fn run(&mut self) -> anyhow::Result<()> {
+    pub fn run(&mut self, tx: mpsc::Sender<VlcCommand>) -> anyhow::Result<()> {
         loop {
             let chunk = self.rx.recv()?;
 
@@ -131,7 +137,7 @@ impl AudioConsumer {
                 let chunk: Vec<f32> = self.input_accum.drain(..kws::CHUNK_SAMPLES).collect();
                 match self.state {
                     PipelineState::Listening => self.process_listening(&chunk),
-                    PipelineState::Capturing => self.process_capturing(&chunk),
+                    PipelineState::Capturing => self.process_capturing(&chunk, &tx),
                 }
             }
         }
@@ -166,16 +172,19 @@ impl AudioConsumer {
     /// Transition: Listening → Capturing.
     fn start_capture(&mut self) {
         self.asr_stream = Some(self.asr_recognizer.create_stream());
-        self.asr_buffer.clear();
+        self.vad_accum.clear();
+        self.asr_heard_speech = false;
+        self.asr_last_partial.clear();
         self.asr_silence_start = None;
         self.asr_total_duration = Duration::ZERO;
         self.vad.reset();
         self.state = PipelineState::Capturing;
+        tracing::debug!("Entering capture");
     }
 
     /// Feeds one 100 ms chunk to the ASR stream and ends the command on
     /// sustained silence, an ASR endpoint, or the max-duration cap.
-    fn process_capturing(&mut self, chunk: &[f32]) {
+    fn process_capturing(&mut self, chunk: &[f32], tx: &mpsc::Sender<VlcCommand>) {
         let Some(stream) = self.asr_stream.as_ref() else {
             tracing::warn!("Capturing without an ASR stream; returning to Listening");
             self.finish_capture();
@@ -187,25 +196,63 @@ impl AudioConsumer {
             self.asr_recognizer.decode(stream);
         }
         let endpoint = self.asr_recognizer.is_endpoint(stream);
+        let partial_text = self
+            .asr_recognizer
+            .get_result(stream)
+            .map(|result| result.text.trim().to_string())
+            .unwrap_or_default();
 
-        self.vad.accept_waveform(chunk);
-        let is_speech = self.vad.detected();
-        // We only need the live speech flag, not the queued speech segments.
-        self.vad.clear();
+        // Silero VAD expects exact `WINDOW_SIZE` (512-sample) slices at 16 kHz.
+        self.vad_accum.extend_from_slice(chunk);
+        let vad_window = vad::WINDOW_SIZE as usize;
+        let mut is_speech = false;
+        while self.vad_accum.len() >= vad_window {
+            let window: Vec<f32> = self.vad_accum.drain(..vad_window).collect();
+            self.vad.accept_waveform(&window);
+            if self.vad.detected() {
+                is_speech = true;
+            }
+            // We only need the live speech flag, not the queued speech segments.
+            self.vad.clear();
+        }
+
+        let partial_grew = !partial_text.is_empty() && partial_text != self.asr_last_partial;
+        if partial_grew {
+            self.asr_last_partial = partial_text.clone();
+        }
+        let active_speech = is_speech || partial_grew;
+
+        let peak = chunk.iter().fold(0.0_f32, |acc, &s| acc.max(s.abs()));
+        tracing::debug!(
+            is_speech,
+            heard_speech = self.asr_heard_speech,
+            peak,
+            partial = %partial_text,
+            "Capture chunk"
+        );
 
         self.asr_total_duration += kws::CHUNK_DURATION;
 
-        let silence_done = if is_speech {
+        let silence_done = if active_speech {
+            self.asr_heard_speech = true;
             self.asr_silence_start = None;
             false
         } else {
             let start = *self.asr_silence_start.get_or_insert_with(Instant::now);
-            start.elapsed() >= asr::SILENCE_TIMEOUT
+            let timeout = if self.asr_heard_speech {
+                asr::SILENCE_TIMEOUT
+            } else {
+                asr::INITIAL_SPEECH_TIMEOUT
+            };
+            start.elapsed() >= timeout
         };
         let timed_out = self.asr_total_duration >= asr::MAX_CAPTURE_DURATION;
 
         if silence_done || endpoint || timed_out {
-            // Flush the stream so trailing frames are decoded before reading the result.
+            // Feed trailing silence so streaming Zipformer flushes right-context frames
+            // for short utterances before `input_finished()`.
+            let tail_padding = vec![0.0_f32; asr::TAIL_PADDING_SAMPLES];
+            stream.accept_waveform(audio::TARGET_SAMPLE_RATE as i32, &tail_padding);
             stream.input_finished();
             while self.asr_recognizer.is_ready(stream) {
                 self.asr_recognizer.decode(stream);
@@ -216,9 +263,15 @@ impl AudioConsumer {
                 .map(|result| result.text.trim().to_string())
                 .unwrap_or_default();
 
-            tracing::debug!(silence_done, endpoint, timed_out, "End of command capture");
+            tracing::debug!(
+                silence_done,
+                endpoint,
+                timed_out,
+                text = %text,
+                "End of command capture"
+            );
             if !text.is_empty() {
-                self.dispatch(&text);
+                self.dispatch(&text, tx);
             }
             self.finish_capture();
         }
@@ -227,16 +280,24 @@ impl AudioConsumer {
     /// Transition: Capturing → Listening.
     fn finish_capture(&mut self) {
         self.asr_stream = None;
+        self.vad_accum.clear();
+        self.asr_heard_speech = false;
+        self.asr_last_partial.clear();
         self.asr_silence_start = None;
         self.vad.reset();
         self.kws.reset(&self.kws_stream);
         self.state = PipelineState::Listening;
+        tracing::debug!("Returning to Listening");
     }
 
     /// Hands a recognized command off for execution.
-    fn dispatch(&self, text: &str) {
-        // TODO: parse `text` and dispatch the command.
+    fn dispatch(&self, text: &str, tx: &mpsc::Sender<VlcCommand>) {
         tracing::info!("Command: {text}");
+        if let Some(command) = VlcCommand::from_speech(text) {
+            if let Err(err) = tx.blocking_send(command) {
+                tracing::warn!("Failed to send command to VLC: {err}");
+            }
+        }
     }
 }
 
@@ -256,6 +317,7 @@ mod tests {
     #[test]
     fn capture_returns_to_listening_within_max_duration() -> anyhow::Result<()> {
         let (_tx, rx) = crossbeam_channel::bounded::<Vec<f32>>(1);
+        let (cmd_tx, _cmd_rx) = mpsc::channel(4);
         let mut consumer = AudioConsumer::init(rx, 16_000)?;
 
         consumer.start_capture();
@@ -265,14 +327,14 @@ mod tests {
 
         // Silence never counts as speech, so capture must end at the latest
         // once MAX_CAPTURE_DURATION worth of audio has been fed.
-        let max_chunks = (asr::MAX_CAPTURE_DURATION.as_millis()
-            / kws::CHUNK_DURATION.as_millis()) as usize;
+        let max_chunks =
+            (asr::MAX_CAPTURE_DURATION.as_millis() / kws::CHUNK_DURATION.as_millis()) as usize;
         let silence = vec![0.0_f32; kws::CHUNK_SAMPLES];
         for _ in 0..max_chunks {
             if consumer.state == PipelineState::Listening {
                 break;
             }
-            consumer.process_capturing(&silence);
+            consumer.process_capturing(&silence, &cmd_tx);
         }
 
         assert_eq!(consumer.state, PipelineState::Listening);
@@ -281,12 +343,61 @@ mod tests {
     }
 
     #[test]
+    fn capture_detects_speech_and_transcribes_wav_fixture() -> anyhow::Result<()> {
+        let wav_path = format!("{}/test_wavs/0.wav", asr::MODEL_DIR);
+        let (samples, sample_rate) = crate::audio::format::read_wav_mono_f32(&wav_path)?;
+        assert_eq!(sample_rate as usize, audio::TARGET_SAMPLE_RATE);
+
+        let (_tx, rx) = crossbeam_channel::bounded::<Vec<f32>>(1);
+        let (cmd_tx, _cmd_rx) = mpsc::channel(4);
+        let mut consumer = AudioConsumer::init(rx, sample_rate)?;
+
+        consumer.start_capture();
+        let mut saw_speech = false;
+        let mut saw_partial = false;
+        for chunk in samples.chunks_exact(kws::CHUNK_SAMPLES).take(30) {
+            if consumer.state == PipelineState::Listening {
+                break;
+            }
+            consumer.process_capturing(chunk, &cmd_tx);
+            if consumer.asr_heard_speech {
+                saw_speech = true;
+            }
+            if !consumer.asr_last_partial.is_empty() {
+                saw_partial = true;
+            }
+        }
+
+        assert!(saw_speech, "expected VAD/ASR to detect speech on 0.wav");
+        assert!(
+            saw_partial,
+            "expected ASR to produce non-empty partial transcript on 0.wav"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dispatch_parses_and_sends_command() -> anyhow::Result<()> {
+        let (_tx, rx) = crossbeam_channel::bounded::<Vec<f32>>(1);
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(4);
+        let consumer = AudioConsumer::init(rx, 16_000)?;
+
+        consumer.dispatch("SET VOLUME TO FIFTY PERCENT", &cmd_tx);
+        assert_eq!(cmd_rx.try_recv().ok(), Some(VlcCommand::SetVolume(128)));
+
+        consumer.dispatch("UNRECOGNIZED GIBBERISH", &cmd_tx);
+        assert!(cmd_rx.try_recv().is_err());
+        Ok(())
+    }
+
+    #[test]
     fn audio_consumer_processes_chunks_and_exits_on_disconnect() -> anyhow::Result<()> {
         let (tx, rx) = crossbeam_channel::bounded::<Vec<f32>>(8);
+        let (cmd_tx, _cmd_rx) = mpsc::channel(4);
         let mut consumer = AudioConsumer::init(rx, 48_000)?;
 
         let handle = std::thread::spawn(move || {
-            let result = consumer.run();
+            let result = consumer.run(cmd_tx);
             (result, consumer.input_accum.len())
         });
 

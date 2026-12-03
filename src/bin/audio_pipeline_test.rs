@@ -7,7 +7,13 @@
 fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
     println!("Starting live audio pipeline. Speak a configured wake word (Ctrl+C to stop)...");
-    vlc_controller::audio::audio_thread::run()
+    let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::channel(32);
+    let audio_handle = vlc_controller::audio::audio_thread::run(&cmd_tx)?;
+    audio_handle
+        .consumer_handle
+        .join()
+        .map_err(|_| anyhow::anyhow!("consumer thread panicked"))?;
+    Ok(())
 }
 
 /*Observations from test run

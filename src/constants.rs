@@ -33,13 +33,18 @@ pub mod asr {
     pub const NUM_THREADS: i32 = 2;
     pub const DECODING_METHOD: &str = "greedy_search";
     pub const FEATURE_DIM: i32 = 80;
-    pub const RULE1_MIN_TRAILING_SILENCE: f32 = 2.4;
+    pub const RULE1_MIN_TRAILING_SILENCE: f32 = 3.0;
     pub const RULE2_MIN_TRAILING_SILENCE: f32 = 1.2;
     pub const RULE3_MIN_UTTERANCE_LENGTH: f32 = 20.0;
-    /// End the command after this much continuous silence.
+    /// How long to wait for the user to start speaking after the wake word.
+    pub const INITIAL_SPEECH_TIMEOUT: Duration = Duration::from_secs(3);
+    /// End the command after this much continuous silence once speech has started.
     pub const SILENCE_TIMEOUT: Duration = Duration::from_millis(800);
     /// Hard cap on how long a single command capture may run.
     pub const MAX_CAPTURE_DURATION: Duration = Duration::from_secs(5);
+    /// Trailing silence (0.5 s) fed before `input_finished()` so streaming Zipformer
+    /// flushes right-context frames on short commands.
+    pub const TAIL_PADDING_SAMPLES: usize = super::audio::TARGET_SAMPLE_RATE / 2;
 }
 
 pub mod vad {
@@ -48,12 +53,23 @@ pub mod vad {
     pub const PROVIDER: &str = "cpu";
     pub const NUM_THREADS: i32 = 1;
     /// Speech probability above which a window counts as speech.
-    pub const THRESHOLD: f32 = 0.5;
+    pub const THRESHOLD: f32 = 0.35;
     /// Kept short: the consumer does its own silence timing (`asr::SILENCE_TIMEOUT`).
     pub const MIN_SILENCE_DURATION: f32 = 0.25;
-    pub const MIN_SPEECH_DURATION: f32 = 0.25;
+    pub const MIN_SPEECH_DURATION: f32 = 0.1;
     pub const MAX_SPEECH_DURATION: f32 = 20.0;
     /// Silero VAD expects 512-sample windows at 16 kHz.
     pub const WINDOW_SIZE: i32 = 512;
     pub const BUFFER_SIZE_SECONDS: f32 = 30.0;
+}
+
+pub mod parser {
+    /// VLC's `rc.lua` volume scale maps 0..=1024 where 256 is 100%.
+    pub const RC_VOLUME_100_PERCENT: u32 = 256;
+    /// Maximum spoken volume percentage supported by `rc.lua` (400% = 1024).
+    pub const MAX_VOLUME_PERCENT: u32 = 400;
+    /// Minimum Jaro-Winkler similarity required to fuzzy-correct an ASR word.
+    pub const FUZZY_THRESHOLD: f64 = 0.89;
+    /// Only fuzzy-correct words at least this long to avoid short-word false positives.
+    pub const FUZZY_MIN_WORD_LEN: usize = 5;
 }

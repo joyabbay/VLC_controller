@@ -2,23 +2,31 @@ use anyhow::Result;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc;
 
+use tracing::Level;
+use vlc_controller::audio::audio_thread;
 use vlc_controller::command::VlcCommand;
 use vlc_controller::config::Config;
 use vlc_controller::vlc::{PipeClient, VlcInterface};
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt::init();
-
+    // tracing_subscriber::fmt::init();
+    tracing_subscriber::fmt()
+        .with_max_level(Level::DEBUG)
+        .init();
     let (tx, rx) = mpsc::channel::<VlcCommand>(32);
 
     let mut client = PipeClient::connect(Config::default())?;
 
     // Temporary: read commands from stdin instead of voice input.
-    let input_task = read_commands(tx);
+    let audio_handle = audio_thread::run(&tx)?;
     let client_task = client.run(rx);
 
-    tokio::try_join!(input_task, client_task)?;
+    tokio::try_join!(client_task)?;
+    audio_handle
+        .consumer_handle
+        .join()
+        .map_err(|_| anyhow::anyhow!("consumer thread panicked"))?;
 
     Ok(())
 }

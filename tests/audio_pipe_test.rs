@@ -54,10 +54,11 @@ fn synthetic_pipeline_reaches_consumer() -> anyhow::Result<()> {
     );
 
     let (tx, rx) = crossbeam_channel::bounded::<Vec<f32>>(10);
+    let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::channel(8);
     let mut consumer = AudioConsumer::init(rx, sample_rate).context("failed to init consumer")?;
     let consumer_thread = std::thread::spawn(move || {
         // The loop only exits when the channel closes; the error is expected.
-        let _ = consumer.run();
+        let _ = consumer.run(cmd_tx);
     });
 
     // `AudioConsumer` uses a wall-clock cooldown before it reports a keyword.
@@ -111,10 +112,11 @@ fn live_pipeline_prints_detections() -> anyhow::Result<()> {
     println!("Capturing at {input_rate} Hz for {seconds}s. Say a wake word (e.g. ALEXA) now...");
 
     let (consumer_tx, consumer_rx) = crossbeam_channel::bounded::<Vec<f32>>(10);
+    let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::channel(8);
     let mut consumer =
         AudioConsumer::init(consumer_rx, input_rate).context("failed to init consumer")?;
     let consumer_thread = std::thread::spawn(move || {
-        let _ = consumer.run();
+        let _ = consumer.run(cmd_tx);
     });
 
     // Relay captured chunks into the consumer until the deadline, then close
