@@ -1,8 +1,7 @@
 use rubato::audioadapter_buffers::direct::SequentialSliceOfVecs;
 use rubato::{Fft, FixedSync, Indexing, Resampler};
 
-pub const TARGET_SAMPLE_RATE: usize = 16_000;
-const FFT_CHUNK_SIZE: usize = 1024;
+use crate::constants::audio::{FFT_CHUNK_SIZE, TARGET_SAMPLE_RATE};
 
 /// Incremental 16 kHz mono resampler.
 ///
